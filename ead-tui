@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # ead-tui: TUI control for the EAD Mic PipeWire filter chain (EAD = Easy Audio)
+# SPDX-License-Identifier: MIT
 #
 # Recreates the reference voice-cleanup topology on Linux:
 #   RNNoise -> gate -> 80 Hz high-pass -> de-esser -> compressor -> presence EQ -> limiter

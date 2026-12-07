@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # build-rnnoise.sh: build librnnoise_ladspa.so without cmake
+# SPDX-License-Identifier: MIT
 #
 # The RNNoise LADSPA plugin from noise-suppression-for-voice is small and self contained
 # This script compiles it with plain gcc/g++ so that no cmake or root access is needed

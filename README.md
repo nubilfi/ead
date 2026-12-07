@@ -205,6 +205,8 @@ This uses plain `gcc`/`g++` (no cmake) and clones [noise-suppression-for-voice](
 
 ## Licences
 
-- `librnnoise_ladspa.so` is built from noise-suppression-for-voice (GPL-3.0), which embeds RNNoise (BSD-3-Clause)
-- LSP plugins are LGPL-3.0+ and are not bundled, the installer downloads the Debian package
-- This TUI and its configs are provided as-is for personal use
+EAD (the TUI, installer, presets and documentation) is released under the **MIT License**, see [`LICENSE`](LICENSE)
+
+The bundled plugin is licensed differently:
+
+- `lib/librnnoise_ladspa.so` is built from [noise-suppression-for-voice](https://github.com/werman/noise-suppression-for-voice) (GPL-3.0), which embeds [RNNoise](https://github.com/xiph/rnnoise) (BSD-3-Clause). Full texts: [`licenses/GPL-3.0.txt`](licenses/GPL-3.0.txt) and [`licenses/BSD-3-Clause.txt`](licenses/BSD-3-Clause.txt). The source is rebuilt with `./build-rnnoise.sh`, see [`THIRD-PARTY.md`](THIRD-PARTY.md) for the corresponding-source notes

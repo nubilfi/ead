@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # check-chain.sh offline smoke test for a generated EAD chain.
+# SPDX-License-Identifier: MIT
 # Verifies the RNNoise plugin, LSP LV2, config syntax and service state.
 set -uo pipefail
 ok() { printf '  ok   %s\n' "$1"; }

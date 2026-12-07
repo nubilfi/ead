@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # install.sh: install the EAD Mic filter chain for the current user
+# SPDX-License-Identifier: MIT
 # No root is required: LV2 plugins are unpacked into ~/.lv2 when missing
 
 set -euo pipefail
