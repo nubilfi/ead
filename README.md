@@ -4,6 +4,15 @@ A TUI-controlled reimplementation of a **mic cleanup/"studio sound"** chain with
 
 The reference app processes the microphone with a fixed voice-cleanup chain. EAD rebuilds the same topology from free components and exposes the result as a dedicated virtual source called **EAD Mic**, so _OBS_ and _SimpleScreenRecorder_ can select it without changing the system-wide default microphone
 
+```
+hardware mic
+   │
+   ▼
+RNNoise  ──►  gate  ──►  80 Hz high-pass  ──►  de-esser  ──►  compressor  ──►  presence EQ  ──►  limiter
+   │                                                                                              │
+   └──────────────────────────────  EAD Mic (virtual source)  ◄───────────────────────────────┘
+```
+
 ```mermaid
 flowchart LR
     A[Hardware Mic] --> B[RNNoise]
@@ -13,7 +22,7 @@ flowchart LR
     E --> F[Compressor]
     F --> G[Presence EQ]
     G --> H[Limiter]
-    H --> I[EAD Mic<br/>(Virtual Source)]
+    H --> I["EAD Mic<br/>(Virtual Source)"]
 ```
 
 The hardware mic stays the default input. That is deliberate, if the virtual source were the default, the chain would capture its own output and feed back
