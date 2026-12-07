@@ -1,0 +1,894 @@
+#!/usr/bin/env bash
+# ead-tui: TUI control for the EAD Mic PipeWire filter chain (EAD = Easy Audio)
+#
+# Recreates the reference voice-cleanup topology on Linux:
+#   RNNoise -> gate -> 80 Hz high-pass -> de-esser -> compressor -> presence EQ -> limiter
+#
+# The processed signal is exposed as the virtual source "EAD Mic" so that
+# OBS and SimpleScreenRecorder can select it explicitly. The hardware mic keeps being the system default
+# which prevents the classic virtual-mic feedback loop
+
+set -uo pipefail
+
+APP="ead-tui"
+VER="1.0"
+
+CONF_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/ead-mic"
+SETTINGS="$CONF_DIR/settings.conf"
+CHAIN="$CONF_DIR/ead-mic.conf"
+PRESET_DIR="$CONF_DIR/presets"
+PIDFILE="$CONF_DIR/chain.pid"
+RUNDIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
+
+UNIT_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user"
+SERVICE="ead-mic.service"
+UNIT="$UNIT_DIR/$SERVICE"
+
+LADSPA_SO="${EAD_LADSPA:-$HOME/.local/lib/ladspa/librnnoise_ladspa.so}"
+LV2_PATH_DEFAULT="$HOME/.lv2:/usr/lib/lv2:/usr/lib/x86_64-linux-gnu/lv2:/usr/local/lib/lv2"
+
+SOURCE_NAME="ead_mic"
+CAPTURE_NAME="ead_mic.capture"
+
+# defaults
+defaults() {
+	PRESET="studio"
+	MIC=""
+	BYPASS=0
+	GATE_DB=-45
+	GATE_AT=1
+	GATE_HOLD=100
+	GATE_RT=150
+	HPF_HZ=80
+	DEESS_DB=-28
+	DEESS_FREQ=6500
+	DEESS_RATIO=6
+	DEESS_AT=1
+	DEESS_RT=60
+	COMP_DB=-18
+	COMP_RATIO=3
+	COMP_AT=10
+	COMP_RT=100
+	COMP_KNEE=6
+	LIM_DB=-1
+	LIM_RT=50
+	EQ_DB=1.5
+	EQ_FREQ=3200
+	EQ_Q=0.9
+	VAD=0
+	NOISE=100
+	OUT_DB=0
+}
+
+mkdir -p "$CONF_DIR" "$PRESET_DIR" 2>/dev/null
+
+defaults
+# shellcheck disable=SC1090
+[ -f "$SETTINGS" ] && . "$SETTINGS"
+
+# helpers
+is_num() { [[ "${1:-}" =~ ^-?[0-9]+([.][0-9]+)?$ ]]; }
+clamp() { awk -v v="$1" -v a="$2" -v b="$3" 'BEGIN{ if(v<a)v=a; if(v>b)v=b; printf "%.6g", v }'; }
+lin() { awk -v d="$1" 'BEGIN{ printf "%.6f", 10^(d/20) }'; }
+knee() { awk -v d="$1" 'BEGIN{ printf "%.6f", 10^(-d/20) }'; }
+
+have_systemd() { systemctl --user show-environment >/dev/null 2>&1; }
+unit_installed() { [ -f "$UNIT" ]; }
+
+svc_active() {
+	if have_systemd && unit_installed; then
+		systemctl --user is-active --quiet "$SERVICE"
+	else
+		[ -f "$PIDFILE" ] && kill -0 "$(cat "$PIDFILE")" 2>/dev/null
+	fi
+}
+
+source_visible() {
+	pactl list short sources 2>/dev/null | awk '{print $2}' | grep -qx "$SOURCE_NAME"
+}
+
+default_source() { pactl get-default-source 2>/dev/null; }
+
+all_sources() {
+	pactl list short sources 2>/dev/null | awk '{print $2}' | grep -v "^${SOURCE_NAME}$"
+}
+
+# sources that make sense as a microphone, monitors are hidden unless asked
+mic_sources() {
+	local include_monitors="${1:-0}"
+	local n
+	while IFS= read -r n; do
+		[ -z "$n" ] && continue
+		[ "$n" = "$SOURCE_NAME" ] && continue
+		case "$n" in
+		*.monitor) [ "$include_monitors" = 1 ] && echo "$n" ;;
+		*) echo "$n" ;;
+		esac
+	done < <(all_sources)
+}
+
+# pick the input device to bake into the chain, explicit choice wins, otherwise
+# follow the system default, but never follow virtual source
+resolve_mic() {
+	local want="${MIC:-}"
+	# a pinned device may have been unplugged, fall back to the system default
+	# only real capture sources are accepted (monitor sources are not mics)
+	if [ -n "$want" ] && ! mic_sources 0 | grep -qx "$want"; then
+		want=""
+	fi
+	if [ -z "$want" ]; then
+		want="$(default_source)"
+		case "$want" in
+		"" | "@DEFAULT_SOURCE@" | "$SOURCE_NAME")
+			want="$(mic_sources 0 | head -n1)"
+			;;
+		esac
+	fi
+	printf '%s' "$want"
+}
+
+# presets and settings
+preset_names() {
+	local f
+	for f in "$PRESET_DIR"/*.conf; do
+		[ -e "$f" ] || continue
+		basename "$f" .conf
+	done | sort
+}
+
+load_preset() {
+	local name="$1" f="$PRESET_DIR/$1.conf"
+	[ -f "$f" ] || return 1
+	PRESET="$name"
+	# shellcheck disable=SC1090
+	. "$f"
+	return 0
+}
+
+save_settings() {
+	{
+		echo "# ead-tui settings (written automatically)"
+		echo "PRESET=$PRESET"
+		printf 'MIC=%q\n' "$MIC"
+		echo "BYPASS=$BYPASS"
+		echo "GATE_DB=$GATE_DB"
+		echo "GATE_AT=$GATE_AT"
+		echo "GATE_HOLD=$GATE_HOLD"
+		echo "GATE_RT=$GATE_RT"
+		echo "HPF_HZ=$HPF_HZ"
+		echo "DEESS_DB=$DEESS_DB"
+		echo "DEESS_FREQ=$DEESS_FREQ"
+		echo "DEESS_RATIO=$DEESS_RATIO"
+		echo "DEESS_AT=$DEESS_AT"
+		echo "DEESS_RT=$DEESS_RT"
+		echo "COMP_DB=$COMP_DB"
+		echo "COMP_RATIO=$COMP_RATIO"
+		echo "COMP_AT=$COMP_AT"
+		echo "COMP_RT=$COMP_RT"
+		echo "COMP_KNEE=$COMP_KNEE"
+		echo "LIM_DB=$LIM_DB"
+		echo "LIM_RT=$LIM_RT"
+		echo "EQ_DB=$EQ_DB"
+		echo "EQ_FREQ=$EQ_FREQ"
+		echo "EQ_Q=$EQ_Q"
+		echo "VAD=$VAD"
+		echo "NOISE=$NOISE"
+		echo "OUT_DB=$OUT_DB"
+	} >"$SETTINGS"
+}
+
+# chain generation
+gen_chain() {
+	local mic mic_escaped target="" dry
+	mic="$(resolve_mic)"
+	# pin the resolved device at start time, this makes the graph independent of later default-source
+	# changes and prevents a self-feedback loop if EAD mic ever becomes the default
+	# "Follow system default" means "re-resolve when start or apply a preset"
+	if [ -n "$mic" ]; then
+		mic_escaped="$(printf '%s' "$mic" | sed 's/\\/\\\\/g; s/"/\\"/g')"
+		target="target.object = \"$mic_escaped\""
+	fi
+	dry="$(awk -v n="$NOISE" 'BEGIN{ printf "%.4f", 1-(n/100) }')"
+
+	mkdir -p "$(dirname "$CHAIN")"
+
+	if [ "${BYPASS:-0}" = "1" ]; then
+		cat >"$CHAIN" <<EOF
+# Generated by ead-tui -- do not edit while the service is running
+# A/B bypass: a single flat biquad, no denoise, no dynamics, no added latency
+context.properties = { log.level = 0 }
+context.spa-libs = {
+    audio.convert.* = audioconvert/libspa-audioconvert
+    support.*       = support/libspa-support
+}
+context.modules = [
+    { name = libpipewire-module-rt flags = [ ifexists nofail ] }
+    { name = libpipewire-module-protocol-native }
+    { name = libpipewire-module-client-node }
+    { name = libpipewire-module-adapter }
+    { name = libpipewire-module-filter-chain
+      args = {
+        node.description = "EAD Mic (bypass)"
+        media.name = "EAD Mic"
+        filter.graph = {
+          nodes = [
+            { type = builtin name = flat label = bq_highpass
+              control = { "Freq" = 10.0 "Q" = 0.5 } }
+          ]
+          inputs = [ "flat:In" ]
+          outputs = [ "flat:Out" ]
+        }
+        capture.props = {
+          node.name = "$CAPTURE_NAME"
+          node.passive = true
+          audio.channels = 1
+          audio.position = [ MONO ]
+          audio.rate = 48000
+          $target
+        }
+        playback.props = {
+          node.name = "$SOURCE_NAME"
+          node.description = "EAD Mic"
+          media.class = "Audio/Source"
+          audio.channels = 1
+          audio.position = [ MONO ]
+          audio.rate = 48000
+          priority.session = 0
+          node.dont-fallback = true
+        }
+      }
+    }
+]
+EOF
+		return 0
+	fi
+
+	cat >"$CHAIN" <<EOF
+# Generated by ead-tui -- do not edit while the service is running
+# Topology and starting values follow the reference voice cleanup:
+#   RNNoise -> gate -> high-pass -> de-esser -> compressor -> presence EQ -> limiter
+context.properties = { log.level = 0 }
+context.spa-libs = {
+    audio.convert.* = audioconvert/libspa-audioconvert
+    support.*       = support/libspa-support
+}
+context.modules = [
+    { name = libpipewire-module-rt flags = [ ifexists nofail ] }
+    { name = libpipewire-module-protocol-native }
+    { name = libpipewire-module-client-node }
+    { name = libpipewire-module-adapter }
+    { name = libpipewire-module-filter-chain
+      args = {
+        node.description = "EAD Mic"
+        media.name = "EAD Mic"
+        filter.graph = {
+          nodes = [
+            { type = ladspa name = rnnoise
+              plugin = "$LADSPA_SO"
+              label = noise_suppressor_mono
+              control = {
+                "VAD Threshold (%)" = $VAD
+                "VAD Grace Period (ms)" = 100
+                "Retroactive VAD Grace (ms)" = 0
+                "Dry Mix" = $dry
+              } }
+            { type = lv2 name = gate
+              plugin = "http://lsp-plug.in/plugins/lv2/gate_mono"
+              control = {
+                "enabled" = 1
+                "gt" = $(lin "$GATE_DB")
+                "gh" = 0
+                "at" = $GATE_AT
+                "rt" = $GATE_RT
+                "hold" = $GATE_HOLD
+                "gr" = 0.000251
+              } }
+            { type = builtin name = hpf label = bq_highpass
+              control = { "Freq" = $(awk -v f="$HPF_HZ" 'BEGIN{ if(f<10)f=10; printf "%.1f", f }') "Q" = 0.707 } }
+            { type = lv2 name = deesser
+              plugin = "http://lsp-plug.in/plugins/lv2/compressor_mono"
+              control = {
+                "al" = $(lin "$DEESS_DB")
+                "cr" = $DEESS_RATIO
+                "at" = $DEESS_AT
+                "rt" = $DEESS_RT
+                "kn" = 0.50118
+                "scm" = 1
+                "shpm" = 2
+                "shpf" = $DEESS_FREQ
+              } }
+            { type = lv2 name = comp
+              plugin = "http://lsp-plug.in/plugins/lv2/compressor_mono"
+              control = {
+                "al" = $(lin "$COMP_DB")
+                "cr" = $COMP_RATIO
+                "at" = $COMP_AT
+                "rt" = $COMP_RT
+                "kn" = $(knee "$COMP_KNEE")
+                "scm" = 1
+              } }
+            { type = builtin name = eq label = bq_peaking
+              control = { "Freq" = $EQ_FREQ "Q" = $EQ_Q "Gain" = $EQ_DB } }
+            { type = lv2 name = limiter
+              plugin = "http://lsp-plug.in/plugins/lv2/limiter_mono"
+              control = {
+                "th" = $(lin "$LIM_DB")
+                "rt" = $LIM_RT
+                "lk" = 5.0
+                "at" = 5.0
+                "alr" = 0
+                "boost" = 0
+                "g_in" = $(lin "$OUT_DB")
+              } }
+          ]
+          inputs = [ "rnnoise:Input" ]
+          outputs = [ "limiter:out" ]
+          links = [
+            { output = "rnnoise:Output" input = "gate:in" }
+            { output = "gate:out" input = "hpf:In" }
+            { output = "hpf:Out" input = "deesser:in" }
+            { output = "deesser:out" input = "comp:in" }
+            { output = "comp:out" input = "eq:In" }
+            { output = "eq:Out" input = "limiter:in" }
+          ]
+        }
+        capture.props = {
+          node.name = "$CAPTURE_NAME"
+          node.passive = true
+          audio.channels = 1
+          audio.position = [ MONO ]
+          audio.rate = 48000
+          $target
+        }
+        playback.props = {
+          node.name = "$SOURCE_NAME"
+          node.description = "EAD Mic"
+          media.class = "Audio/Source"
+          audio.channels = 1
+          audio.position = [ MONO ]
+          audio.rate = 48000
+          priority.session = 0
+          node.dont-fallback = true
+        }
+      }
+    }
+]
+EOF
+}
+
+# service and process control
+install_unit() {
+	mkdir -p "$UNIT_DIR"
+	cat >"$UNIT" <<EOF
+[Unit]
+Description=EAD Mic - PipeWire filter chain
+Documentation=man:pipewire(1)
+After=pipewire.service
+BindsTo=pipewire.service
+PartOf=pipewire.service
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+Environment=LV2_PATH=$LV2_PATH_DEFAULT
+ExecStart=/usr/bin/pipewire -c "$CHAIN"
+Restart=on-failure
+RestartSec=1
+Slice=session.slice
+LockPersonality=yes
+
+[Install]
+WantedBy=default.target
+EOF
+	if have_systemd; then
+		systemctl --user daemon-reload
+	fi
+}
+
+wait_for_source() {
+	local i hits=0
+	# require two consecutive hits so a stale node from the previous instance
+	# cannot make a restart look successful
+	for i in $(seq 1 60); do
+		if source_visible; then
+			hits=$((hits + 1))
+			[ "$hits" -ge 2 ] && return 0
+		else
+			hits=0
+		fi
+		sleep 0.1
+	done
+	return 1
+}
+
+start_chain() {
+	if [ "${BYPASS:-0}" != "1" ] && [ -z "$(resolve_mic)" ]; then
+		echo "No microphone found. Connect one, pick one in the TUI, or check that wireplumber is running." >&2
+		return 1
+	fi
+	gen_chain || return 1
+	if have_systemd; then
+		unit_installed || install_unit
+		systemctl --user reset-failed "$SERVICE" 2>/dev/null
+		systemctl --user restart "$SERVICE" || return 1
+		sleep 0.3
+	else
+		[ -f "$PIDFILE" ] && kill "$(cat "$PIDFILE")" 2>/dev/null
+		sleep 0.2
+		setsid /usr/bin/pipewire -c "$CHAIN" >"$CONF_DIR/chain.log" 2>&1 &
+		echo $! >"$PIDFILE"
+	fi
+	wait_for_source
+}
+
+stop_chain() {
+	if have_systemd && unit_installed; then
+		systemctl --user stop "$SERVICE" 2>/dev/null
+	else
+		if [ -f "$PIDFILE" ]; then
+			kill "$(cat "$PIDFILE")" 2>/dev/null
+			rm -f "$PIDFILE"
+		fi
+	fi
+	# give PipeWire a moment to retire the node
+	local i
+	for i in $(seq 1 30); do
+		source_visible || return 0
+		sleep 0.1
+	done
+	return 0
+}
+
+restart_chain() { start_chain; }
+
+# status/doctor
+status_text() {
+	local active="no" src="not visible" def presetname mic
+	svc_active && active="yes"
+	source_visible && src="yes"
+	def="$(default_source)"
+	presetname="$(printf '%s' "$PRESET" | tr '[:lower:]' '[:upper:]')"
+	mic="$(resolve_mic)"
+	[ -z "$mic" ] && mic="(none found)"
+
+	printf 'Service      : %s (%s)\n' "$active" "$SERVICE"
+	printf 'EAD Mic   : %s\n' "$src"
+	printf 'Input device : %s\n' "$mic"
+	printf 'Preset       : %s%s\n' "$presetname" "$([ "$BYPASS" = 1 ] && printf '  [BYPASS]')"
+	printf 'Noise supp.  : %s%%\n' "$NOISE"
+	printf 'Gate         : %s dB\n' "$GATE_DB"
+	printf 'Compressor   : %s dB, %s:1\n' "$COMP_DB" "$COMP_RATIO"
+	printf 'De-esser     : %s dB @ %s Hz\n' "$DEESS_DB" "$DEESS_FREQ"
+	printf 'Presence EQ  : %s dB @ %s Hz\n' "$EQ_DB" "$EQ_FREQ"
+	printf 'Output gain  : %s dB (pre-limiter)\n' "$OUT_DB"
+	printf 'Limiter      : %s dB\n' "$LIM_DB"
+	printf '\nAdds about 35 ms (RNNoise + limiter lookahead) when processing is active\n'
+	if [ "$def" = "$SOURCE_NAME" ]; then
+		printf '\nWARNING: EAD Mic is the system default source\n'
+		printf 'Set the hardware mic back as default to avoid a feedback loop\n'
+	fi
+}
+
+doctor_text() {
+	local ok="OK" bad="MISSING" lsp="" f
+	for f in "$HOME/.lv2/lsp-plugins.lv2" /usr/lib/lv2/lsp-plugins.lv2 /usr/lib/x86_64-linux-gnu/lv2/lsp-plugins.lv2; do
+		[ -f "$f/manifest.ttl" ] && lsp="$f" && break
+	done
+	printf 'PipeWire      : %s\n' "$(pipewire --version 2>/dev/null | tail -1 || echo missing)"
+	printf 'pactl         : %s\n' "$(command -v pactl >/dev/null && echo OK || echo MISSING)"
+	printf 'RNNoise LADSPA: %s\n' "$([ -f "$LADSPA_SO" ] && echo "$ok ($LADSPA_SO)" || echo "$bad ($LADSPA_SO)")"
+	printf 'LSP LV2       : %s\n' "$([ -n "$lsp" ] && echo "$ok ($lsp)" || echo "$bad - run install.sh")"
+	printf 'systemd user  : %s\n' "$(have_systemd && echo OK || echo 'not available (direct mode)')"
+	printf 'WirePlumber   : %s\n' "$(pgrep -x wireplumber >/dev/null && echo OK || echo 'not running - start it (systemctl --user start wireplumber)')"
+	local rate
+	rate="$(pactl info 2>/dev/null | awk -F': ' '/Default Sample Specification/{print $2}')"
+	printf 'Default rate  : %s\n' "$rate"
+	case "$rate" in
+	*48000*) : ;;
+	*[0-9]*) printf 'NOTE          : PipeWire is not at 48 kHz. RNNoise expects 48 kHz,\n                the chain resamples, but latency and quality are best at 48 kHz\n' ;;
+	esac
+	printf 'Unit file     : %s\n' "$(unit_installed && echo "$UNIT" || echo 'not installed')"
+	printf 'Config file   : %s\n' "$([ -f "$CHAIN" ] && echo "$CHAIN" || echo 'not generated yet')"
+	printf '\n'
+	if have_systemd && unit_installed; then
+		printf 'Last service log:\n'
+		journalctl --user -u "$SERVICE" -n 8 --no-pager 2>/dev/null | sed 's/^/  /'
+	fi
+}
+
+# menu helpers
+menu() { # title text height width tag1 item1 tag2 item2 ...
+	local title="$1" text="$2" h="$3" w="$4"
+	shift 4
+	whiptail --title "$title" --menu "$text" "$h" "$w" 12 "$@" 3>&1 1>&2 2>&3
+}
+
+msg() { whiptail --title "$APP" --msgbox "$1" "${2:-16}" "${3:-72}"; }
+
+ask() { # title prompt default
+	whiptail --title "$1" --inputbox "$2" 10 70 "$3" 3>&1 1>&2 2>&3
+}
+
+confirm() {
+	whiptail --title "$APP" --yesno "$1" 10 70
+}
+
+# numeric prompt with range check, returns 1 on cancel
+ask_num() { # title prompt default min max
+	local t="$1" p="$2" def="$3" min="$4" max="$5" v
+	while :; do
+		v="$(ask "$t" "$p" "$def")" || return 1
+		if ! is_num "$v"; then
+			msg "Please enter a number."
+			def="$def"
+			continue
+		fi
+		if awk -v v="$v" -v a="$min" -v b="$max" 'BEGIN{exit !(v<a || v>b)}'; then
+			msg "Out of range: $min .. $max"
+			def="$v"
+			continue
+		fi
+		printf '%s' "$v"
+		return 0
+	done
+}
+
+# actions
+action_start() {
+	local out
+	if ! out="$(start_chain 2>&1)"; then
+		msg "Could not start EAD Mic.\n\n$out\n\nRun the doctor in the main menu for details."
+		return
+	fi
+	if source_visible; then
+		msg "EAD Mic is running.\n\nSelect \"EAD Mic\" as the microphone in OBS or SimpleScreenRecorder."
+	else
+		msg "The service started but \"EAD Mic\" did not appear.\n\nRun the doctor in the main menu."
+	fi
+}
+
+action_stop() {
+	stop_chain
+	msg "EAD Mic stopped."
+}
+
+action_presets() {
+	local names=() f n choice
+	for f in "$PRESET_DIR"/*.conf; do
+		[ -e "$f" ] || continue
+		n="$(basename "$f" .conf)"
+		names+=("$n" "$(
+			. "$f" 2>/dev/null
+			printf '%s' "${NAME:-$n}"
+		)")
+	done
+	[ ${#names[@]} -gt 0 ] || {
+		msg "No presets found in $PRESET_DIR"
+		return
+	}
+	choice="$(menu "Presets" "Choose a preset. Applying it restarts the chain." 20 70 "${names[@]}")" || return
+	if load_preset "$choice"; then
+		save_settings
+		if svc_active; then
+			start_chain >/dev/null 2>&1
+		fi
+		msg "Preset \"$NAME\" applied."
+	fi
+}
+
+action_mic() {
+	local list=() n choice
+	list+=("__default__" "Follow system default")
+	while IFS= read -r n; do
+		[ -z "$n" ] && continue
+		list+=("$n" "$n")
+	done < <(mic_sources 0)
+
+	[ ${#list[@]} -gt 2 ] || {
+		msg "No input devices found. Connect a microphone first."
+		return
+	}
+
+	choice="$(menu "Input microphone" "Current: $([ -n "$MIC" ] && echo "$MIC" || echo 'follow system default')" 22 78 "${list[@]}")" || return
+	if [ "$choice" = "__default__" ]; then
+		MIC=""
+	else
+		MIC="$choice"
+	fi
+	save_settings
+	if svc_active; then
+		if start_chain >/dev/null 2>&1; then
+			msg "Input switched to:\n\n$([ -n "$MIC" ] && echo "$MIC" || echo 'system default')"
+		else
+			msg "Could not restart the chain. Check the doctor."
+		fi
+	else
+		msg "Input saved. It will be used next time you start EAD Mic."
+	fi
+}
+
+action_tune() {
+	local choice v
+	while :; do
+		choice="$(menu "Tune" "Values are applied immediately (the chain restarts)." 24 78 \
+			noise "Noise reduction       : ${NOISE}%" \
+			gate "Gate threshold        : ${GATE_DB} dB" \
+			comp "Compressor threshold  : ${COMP_DB} dB" \
+			ratio "Compressor ratio      : ${COMP_RATIO}:1" \
+			deess "De-esser threshold    : ${DEESS_DB} dB" \
+			eq "Presence EQ           : ${EQ_DB} dB @ ${EQ_FREQ} Hz" \
+			hpf "High-pass filter      : ${HPF_HZ} Hz" \
+			out "Output gain           : ${OUT_DB} dB" \
+			lim "Limiter ceiling       : ${LIM_DB} dB" \
+			back "Back")" || return
+
+		case "$choice" in
+		back) return ;;
+		noise)
+			v="$(ask_num "Noise reduction" "RNNoise wet amount in percent (100 = fully processed, 0 = dry)." "$NOISE" 0 100)" || continue
+			NOISE="$v"
+			;;
+		gate)
+			v="$(ask_num "Gate threshold" "Below this level the gate closes. Typical: -50 .. -35 dB." "$GATE_DB" -70 -10)" || continue
+			GATE_DB="$v"
+			;;
+		comp)
+			v="$(ask_num "Compressor threshold" "Typical: -30 .. -12 dB." "$COMP_DB" -50 0)" || continue
+			COMP_DB="$v"
+			;;
+		ratio)
+			v="$(ask_num "Compressor ratio" "1 = off, 3 = gentle, 6 = heavy." "$COMP_RATIO" 1 20)" || continue
+			COMP_RATIO="$v"
+			;;
+		deess)
+			v="$(ask_num "De-esser threshold" "Typical: -35 .. -20 dB." "$DEESS_DB" -50 -6)" || continue
+			DEESS_DB="$v"
+			;;
+		eq)
+			v="$(ask_num "Presence EQ gain" "Boost or cut around ${EQ_FREQ} Hz." "$EQ_DB" -6 6)" || continue
+			EQ_DB="$v"
+			;;
+		hpf)
+			v="$(ask_num "High-pass filter" "Cut rumble below this frequency (0 or 10 = off)." "$HPF_HZ" 0 300)" || continue
+			HPF_HZ="$v"
+			;;
+		out)
+			v="$(ask_num "Output gain" "Applied before the limiter, so peaks stay under the ceiling." "$OUT_DB" -24 24)" || continue
+			OUT_DB="$v"
+			;;
+		lim)
+			v="$(ask_num "Limiter ceiling" "Usually -1 dB." "$LIM_DB" -12 0)" || continue
+			LIM_DB="$v"
+			;;
+		esac
+		save_settings
+		if svc_active; then start_chain >/dev/null 2>&1; fi
+	done
+}
+
+action_bypass() {
+	if [ "$BYPASS" = "1" ]; then BYPASS=0; else BYPASS=1; fi
+	save_settings
+	if svc_active; then
+		start_chain >/dev/null 2>&1
+	fi
+	if [ "$BYPASS" = "1" ]; then
+		msg "BYPASS on: the chain is now a flat, zero-latency passthrough."
+	else
+		msg "BYPASS off: processing is active again."
+	fi
+}
+
+action_test() {
+	local secs=5 file rc
+	file="/tmp/ead-mic-test-$(date +%H%M%S).wav"
+	svc_active || {
+		msg "Start EAD Mic first."
+		return
+	}
+	whiptail --title "$APP" --infobox "Recording ${secs}s from EAD Mic...\nSpeak normally." 8 60
+	timeout -s INT "${secs}" pw-cat --record --target "$SOURCE_NAME" --format s16 --rate 48000 --channels 1 "$file" >/dev/null 2>&1
+	rc=$?
+	# timeout returns 124 even after a clean SIGINT; treat a non-empty file as success.
+	if [ -s "$file" ] && [ "$(stat -c %s "$file" 2>/dev/null || echo 0)" -gt 44 ]; then
+		msg "Recorded to:\n$file\n\nPress OK to play it back."
+		pw-cat --playback "$file" >/dev/null 2>&1
+	else
+		msg "Recording failed (rc=$rc). Is the source visible? Try the doctor."
+	fi
+}
+
+action_autostart() {
+	if ! have_systemd; then
+		msg "systemd user services are not available."
+		return
+	fi
+	unit_installed || install_unit
+	if systemctl --user is-enabled --quiet "$SERVICE"; then
+		if confirm "Disable EAD Mic at login?"; then
+			systemctl --user disable "$SERVICE" >/dev/null 2>&1
+			msg "Autostart disabled."
+		fi
+	else
+		if confirm "Start EAD Mic automatically at login?"; then
+			systemctl --user enable "$SERVICE" >/dev/null 2>&1
+			msg "Autostart enabled."
+		fi
+	fi
+}
+
+action_doctor() {
+	msg "$(doctor_text)" 26 78
+}
+
+# main menu
+main_menu() {
+	local choice state
+	while :; do
+		if svc_active; then state="running"; else state="stopped"; fi
+		choice="$(menu "EAD Mic  ($state)" \
+			"Voice cleanup for OBS and SimpleScreenRecorder.\nSelect \"EAD Mic\" inside the recorder." \
+			24 76 \
+			status "Status" \
+			start "Start/restart chain" \
+			stop "Stop chain" \
+			presets "Presets" \
+			mic "Input microphone" \
+			tune "Tune" \
+			bypass "A/B bypass" \
+			test "Test recording" \
+			autostart "Start at login" \
+			doctor "Doctor/logs" \
+			quit "Quit")" || return
+
+		case "$choice" in
+		status) msg "$(status_text)" 22 76 ;;
+		start) action_start ;;
+		stop) action_stop ;;
+		presets) action_presets ;;
+		mic) action_mic ;;
+		tune) action_tune ;;
+		bypass) action_bypass ;;
+		test) action_test ;;
+		autostart) action_autostart ;;
+		doctor) action_doctor ;;
+		quit) return ;;
+		esac
+	done
+}
+
+# command line
+usage() {
+	cat <<EOF
+$APP $VER - TUI control for the EAD Mic filter chain
+
+Usage:
+  $APP                     interactive menu
+  $APP --status            print status
+  $APP --start             generate config, start chain
+  $APP --stop              stop chain
+  $APP --restart           restart chain
+  $APP --preset NAME       load preset (studio, voice, broadcast, gentle, aggressive)
+  $APP --mic NAME          pin input device ("" = follow system default)
+  $APP --bypass on|off     flat passthrough
+  $APP --gen               write config without starting
+  $APP --install-unit      install/refresh the systemd user unit
+  $APP --write-defaults    create settings and presets if missing
+  $APP --doctor            run environment checks
+
+Config: $CONF_DIR
+EOF
+}
+
+cmd_write_defaults() {
+	mkdir -p "$CONF_DIR" "$PRESET_DIR"
+	if [ ! -f "$SETTINGS" ]; then save_settings; fi
+	local d
+	for d in "$(dirname "$(readlink -f "$0")")/share/presets" "$(dirname "$(readlink -f "$0")")/../share/ead-mic/presets"; do
+		[ -d "$d" ] || continue
+		local f
+		for f in "$d"/*.conf; do
+			[ -e "$f" ] || continue
+			[ -e "$PRESET_DIR/$(basename "$f")" ] || cp "$f" "$PRESET_DIR/"
+		done
+	done
+}
+
+while [ $# -gt 0 ]; do
+	case "$1" in
+	--status)
+		printf '%s\n' "$(status_text)"
+		exit 0
+		;;
+	--start)
+		shift
+		start_chain
+		rc=$?
+		source_visible && echo "EAD Mic is running" || echo "EAD Mic did not appear"
+		exit $rc
+		;;
+	--stop)
+		shift
+		stop_chain
+		echo "stopped"
+		exit 0
+		;;
+	--restart)
+		shift
+		start_chain
+		rc=$?
+		echo "restarted"
+		exit $rc
+		;;
+	--preset)
+		shift
+		load_preset "${1:?preset name}" || {
+			echo "unknown preset"
+			exit 1
+		}
+		save_settings
+		if svc_active; then start_chain >/dev/null 2>&1; else gen_chain; fi
+		echo "preset=$PRESET"
+		exit 0
+		;;
+	--mic)
+		shift
+		MIC="${1:-}"
+		save_settings
+		if svc_active; then start_chain >/dev/null 2>&1; else gen_chain; fi
+		echo "mic=${MIC:-default}"
+		exit 0
+		;;
+	--bypass)
+		shift
+		case "${1:-}" in on) BYPASS=1 ;; off) BYPASS=0 ;; *)
+			echo "on|off"
+			exit 2
+			;;
+		esac
+		save_settings
+		if svc_active; then start_chain >/dev/null 2>&1; else gen_chain; fi
+		echo "bypass=$BYPASS"
+		exit 0
+		;;
+	--gen)
+		shift
+		gen_chain
+		echo "$CHAIN"
+		exit 0
+		;;
+	--install-unit)
+		shift
+		install_unit
+		echo "$UNIT"
+		exit 0
+		;;
+	--write-defaults)
+		shift
+		cmd_write_defaults
+		echo "defaults written to $CONF_DIR"
+		exit 0
+		;;
+	--doctor)
+		shift
+		doctor_text
+		exit 0
+		;;
+	-h | --help)
+		usage
+		exit 0
+		;;
+	*)
+		echo "unknown option: $1"
+		usage
+		exit 2
+		;;
+	esac
+done
+
+if ! command -v whiptail >/dev/null; then
+	echo "whiptail is required (apt install whiptail)." >&2
+	exit 1
+fi
+
+main_menu

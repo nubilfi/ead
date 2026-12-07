@@ -1,0 +1,15 @@
+# build-rnnoise.sh: upstream checkout when NSFV_DIR points inside the repo,
+# plus its object dump (normally created in a temp dir instead)
+noise-suppression-for-voice/
+build_manual/
+external/
+*.o
+
+# Local scratch output (test recordings, chain logs)
+*.wav
+*.log
+
+# Editors/OS
+.DS_Store
+*~
+*.swp
